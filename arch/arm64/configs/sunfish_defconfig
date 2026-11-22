@@ -820,7 +820,6 @@ CONFIG_XZ_DEC=y
 # CONFIG_WLAN_VENDOR_ZYDAS is not set
 # CONFIG_USB_OHCI_HCD is not set
 
-# helpers, DSU PMU, KALLSYMS_ALL (KSU resolves functions only), SLUB_DEBUG, SCHEDSTATS, PM_DEBUG,
 # CONFIG_CORESIGHT is not set
 # CONFIG_MSM_JTAGV8 is not set
 # CONFIG_PID_IN_CONTEXTIDR is not set
@@ -832,7 +831,7 @@ CONFIG_XZ_DEC=y
 # CONFIG_ARM_DSU_PMU is not set
 # CONFIG_KALLSYMS_ALL is not set
 # CONFIG_SLUB_DEBUG is not set
-# CONFIG_SCHEDSTATS is not set
+CONFIG_SCHEDSTATS=y
 # CONFIG_PM_DEBUG is not set
 # CONFIG_DVB_MPQ is not set
 # CONFIG_MSM_11AD is not set
