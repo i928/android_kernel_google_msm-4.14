@@ -163,6 +163,16 @@ config IRQ_SBALANCE
 	  proportionally balanced.
 
 if IRQ_SBALANCE
+config IRQ_SBALANCE_BOOT_ENABLED
+	bool "Balance IRQs from boot"
+	default y
+	help
+	  Start with balancing enabled. Say N to build SBalance in but leave
+	  it idle until userspace writes 1 to
+	  /sys/module/sbalance/parameters/enabled (or the kernel command line
+	  has sbalance.enabled=1), e.g. so a vendor IRQ balancer stays in
+	  charge by default.
+
 config IRQ_SBALANCE_POLL_MSEC
 	int "Polling interval in milliseconds"
 	default 3000

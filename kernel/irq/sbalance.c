@@ -79,7 +79,7 @@ static cpumask_t cpu_exclude_mask __read_mostly;
  *   thresh   minimum scaled interrupt gap between heaviest and lightest CPU.
  *   exclude  cpulist that never receives IRQs, e.g. "6-7" ("" = none).
  */
-static bool enabled = true;
+static bool enabled = IS_ENABLED(CONFIG_IRQ_SBALANCE_BOOT_ENABLED);
 module_param(enabled, bool, 0644);
 static unsigned int poll_ms = POLL_MS;
 module_param(poll_ms, uint, 0644);
