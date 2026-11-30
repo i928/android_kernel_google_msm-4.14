@@ -882,3 +882,12 @@ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
 # CONFIG_QCOM_GPI_DMA_DEBUG is not set
 # CONFIG_KALLSYMS_ALL is not set
 # CONFIG_PM_DEBUG is not set
+# SBalance IRQ balancer, built in but idle at boot: vendor msm_irqbalance stays in charge.
+# Switch at runtime (root): stop msm_irqbalance, then echo 1 > /sys/module/sbalance/parameters/enabled
+# (also poll_ms, thresh, exclude there). 2026-11-30 A/B: no gain over msm_irqbalance; on sunfish an IRQ
+# on a big core cost UFS read -38%, hence exclude 6-7 there.
+CONFIG_IRQ_SBALANCE=y
+# CONFIG_IRQ_SBALANCE_BOOT_ENABLED is not set
+CONFIG_IRQ_SBALANCE_POLL_MSEC=3000
+CONFIG_IRQ_SBALANCE_THRESH=1024
+CONFIG_SBALANCE_EXCLUDE_CPUS=""

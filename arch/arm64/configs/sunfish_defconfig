@@ -906,3 +906,12 @@ CONFIG_SCHEDSTATS=y
 # (audio HAL, media.c2, mediaserver, app_process32, ...) make a syscall for every clock_gettime.
 # Needs the clang-only vdso32 build (arch/arm64/Makefile). Selects ARM_ARCH_TIMER_VCT_ACCESS (EL0 cntvct).
 CONFIG_COMPAT_VDSO=y
+# SBalance IRQ balancer, built in but idle at boot: vendor msm_irqbalance stays in charge.
+# Switch at runtime (root): stop msm_irqbalance, then echo 1 > /sys/module/sbalance/parameters/enabled
+# (also poll_ms, thresh, exclude there). 2026-11-30 A/B: no gain over msm_irqbalance; on sunfish an IRQ
+# on a big core cost UFS read -38%, hence exclude 6-7 there.
+CONFIG_IRQ_SBALANCE=y
+# CONFIG_IRQ_SBALANCE_BOOT_ENABLED is not set
+CONFIG_IRQ_SBALANCE_POLL_MSEC=3000
+CONFIG_IRQ_SBALANCE_THRESH=1024
+CONFIG_SBALANCE_EXCLUDE_CPUS="6-7"
