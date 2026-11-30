@@ -30,6 +30,7 @@
 #include <linux/freezer.h>
 #include <linux/irq.h>
 #include <linux/list_sort.h>
+#include <linux/moduleparam.h>
 #include "../sched/sched.h"
 #include "internals.h"
 
@@ -68,6 +69,62 @@ static DEFINE_SPINLOCK(bal_irq_lock);
 static DEFINE_PER_CPU(struct bal_domain, balance_data);
 static DEFINE_PER_CPU(unsigned long, cpu_cap);
 static cpumask_t cpu_exclude_mask __read_mostly;
+
+/*
+ * Runtime knobs, /sys/module/sbalance/parameters/ (or sbalance.<name>= on the
+ * kernel command line). Defaults come from the Kconfig values.
+ *   enabled  0/1: 0 stops moving IRQs (they stay where they were last put);
+ *            counters keep running, so re-enabling starts from fresh data.
+ *   poll_ms  balancing interval, clamped to >= 100 ms (applies next wakeup).
+ *   thresh   minimum scaled interrupt gap between heaviest and lightest CPU.
+ *   exclude  cpulist that never receives IRQs, e.g. "6-7" ("" = none).
+ */
+static bool enabled = true;
+module_param(enabled, bool, 0644);
+static unsigned int poll_ms = POLL_MS;
+module_param(poll_ms, uint, 0644);
+static unsigned int thresh = IRQ_SCALED_THRESH;
+module_param(thresh, uint, 0644);
+
+static DEFINE_SPINLOCK(exclude_lock);
+static bool exclude_set;
+
+static int exclude_param_set(const char *val, const struct kernel_param *kp)
+{
+	cpumask_t mask;
+	char buf[64];
+	int ret;
+
+	/* Strip the trailing newline that `echo` leaves */
+	strlcpy(buf, val, sizeof(buf));
+	strim(buf);
+	ret = cpulist_parse(buf, &mask);
+	if (ret)
+		return ret;
+
+	spin_lock(&exclude_lock);
+	cpumask_copy(&cpu_exclude_mask, &mask);
+	exclude_set = true;
+	spin_unlock(&exclude_lock);
+	return 0;
+}
+
+static int exclude_param_get(char *buffer, const struct kernel_param *kp)
+{
+	int ret;
+
+	spin_lock(&exclude_lock);
+	ret = scnprintf(buffer, PAGE_SIZE, "%*pbl\n",
+			cpumask_pr_args(&cpu_exclude_mask));
+	spin_unlock(&exclude_lock);
+	return ret;
+}
+
+static const struct kernel_param_ops exclude_param_ops = {
+	.set = exclude_param_set,
+	.get = exclude_param_get,
+};
+module_param_cb(exclude, &exclude_param_ops, NULL, 0644);
 
 void sbalance_desc_add(struct irq_desc *desc)
 {
@@ -174,7 +231,8 @@ static unsigned int scale_intrs(unsigned int intrs, int cpu)
 }
 
 /* Returns true if IRQ balancing should stop */
-static bool find_min_bd(const cpumask_t *mask, unsigned int max_intrs,
+static bool find_min_bd(const cpumask_t *mask, const cpumask_t *excl,
+			unsigned int max_intrs,
 			struct bal_domain **min_bd)
 {
 	unsigned int intrs, min_intrs = UINT_MAX;
@@ -190,7 +248,7 @@ static bool find_min_bd(const cpumask_t *mask, unsigned int max_intrs,
 			return true;
 
 		/* Don't consider moving IRQs to this CPU if it's excluded */
-		if (cpumask_test_cpu(cpu, &cpu_exclude_mask))
+		if (cpumask_test_cpu(cpu, excl))
 			continue;
 
 		/* Find the CPU with the lowest relative number of interrupts */
@@ -205,12 +263,12 @@ static bool find_min_bd(const cpumask_t *mask, unsigned int max_intrs,
 		return true;
 
 	/* Don't balance if IRQs are already balanced evenly enough */
-	return max_intrs - min_intrs < IRQ_SCALED_THRESH;
+	return max_intrs - min_intrs < READ_ONCE(thresh);
 }
 
-static void balance_irqs(void)
+static void balance_irqs(bool prime)
 {
-	static cpumask_t cpus;
+	static cpumask_t cpus, excl;
 	struct bal_domain *bd, *max_bd, *min_bd;
 	unsigned int intrs, max_intrs;
 	bool moved_irq = false;
@@ -219,6 +277,10 @@ static void balance_irqs(void)
 
 	cpus_read_lock();
 	rcu_read_lock();
+
+	spin_lock(&exclude_lock);
+	cpumask_copy(&excl, &cpu_exclude_mask);
+	spin_unlock(&exclude_lock);
 
 	/* Find the available CPUs for balancing, if there are any */
 	cpumask_copy(&cpus, cpu_active_mask);
@@ -261,6 +323,10 @@ static void balance_irqs(void)
 		list_add_tail(&bi->move_node, &bd->movable_irqs);
 	}
 
+	/* Disabled: counters are now current, but don't move anything */
+	if (prime)
+		goto unlock;
+
 	/* Find the most interrupt-heavy CPU with movable IRQs */
 	while (1) {
 		max_intrs = 0;
@@ -294,7 +360,7 @@ try_next_heaviest:
 	}
 
 	/* Find the CPU with the lowest relative interrupt count */
-	if (find_min_bd(&cpus, max_intrs, &min_bd))
+	if (find_min_bd(&cpus, &excl, max_intrs, &min_bd))
 		goto unlock;
 
 	/* Sort movable IRQs in descending order of number of new interrupts */
@@ -325,7 +391,7 @@ try_next_heaviest:
 		max_intrs = scale_intrs(max_bd->intrs, max_bd->cpu);
 
 		/* Recheck for the least-heavy CPU since it may have changed */
-		if (find_min_bd(&cpus, max_intrs, &min_bd))
+		if (find_min_bd(&cpus, &excl, max_intrs, &min_bd))
 			break;
 	}
 
@@ -381,13 +447,15 @@ static void sbalance_wait(long poll_jiffies)
 
 static int __noreturn sbalance_thread(void *data)
 {
-	long poll_jiffies = msecs_to_jiffies(POLL_MS);
 	struct bal_domain *bd;
 	int cpu;
 
-	/* Parse the list of CPUs to exclude, if any */
-	if (cpulist_parse(CONFIG_SBALANCE_EXCLUDE_CPUS, &cpu_exclude_mask))
+	/* Parse the Kconfig list of CPUs to exclude, unless the cmdline set it */
+	spin_lock(&exclude_lock);
+	if (!exclude_set &&
+	    cpulist_parse(CONFIG_SBALANCE_EXCLUDE_CPUS, &cpu_exclude_mask))
 		cpu_exclude_mask = CPU_MASK_NONE;
+	spin_unlock(&exclude_lock);
 
 	/* Initialize the data used for balancing */
 	for_each_possible_cpu(cpu) {
@@ -398,8 +466,8 @@ static int __noreturn sbalance_thread(void *data)
 
 	set_freezable();
 	while (1) {
-		sbalance_wait(poll_jiffies);
-		balance_irqs();
+		sbalance_wait(msecs_to_jiffies(max(READ_ONCE(poll_ms), 100U)));
+		balance_irqs(!READ_ONCE(enabled));
 	}
 }
 
