@@ -199,6 +199,15 @@ config SBALANCE_EXCLUDE_CPUS
 	  For example, to ignore CPU0, CPU1, and CPU2, it is valid to provide
 	  "0,1-2" or "0-2" or "0,1,2".
 
+config SBALANCE_IGNORE_IRQS
+	string "IRQs never moved by SBalance"
+	default ""
+	help
+	  Comma-separated IRQ names (as in /proc/interrupts) or IRQ numbers
+	  which SBalance leaves alone, e.g. "msm_drm,kgsl-3d0" to keep
+	  latency-sensitive IRQs where the platform put them. Can be changed at
+	  runtime via /sys/module/sbalance/parameters/ignore.
+
 endif
 
 endmenu
