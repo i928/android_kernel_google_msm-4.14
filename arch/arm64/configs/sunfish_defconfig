@@ -908,10 +908,12 @@ CONFIG_SCHEDSTATS=y
 CONFIG_COMPAT_VDSO=y
 # SBalance IRQ balancer, built in but idle at boot: vendor msm_irqbalance stays in charge.
 # Switch at runtime (root): stop msm_irqbalance, then echo 1 > /sys/module/sbalance/parameters/enabled
-# (also poll_ms, thresh, exclude there). 2026-11-30 A/B: no gain over msm_irqbalance; on sunfish an IRQ
+# (also poll_ms, thresh, exclude, ignore there; enabled=0 hands pinned IRQs back). 2026-11-30 A/B: no gain over msm_irqbalance; on sunfish an IRQ
 # on a big core cost UFS read -38%, hence exclude 6-7 there.
 CONFIG_IRQ_SBALANCE=y
 # CONFIG_IRQ_SBALANCE_BOOT_ENABLED is not set
 CONFIG_IRQ_SBALANCE_POLL_MSEC=3000
 CONFIG_IRQ_SBALANCE_THRESH=1024
 CONFIG_SBALANCE_EXCLUDE_CPUS="6-7"
+# ignore: vendor IGNORED_IRQ only lists per-CPU timers, which are never moved anyway.
+CONFIG_SBALANCE_IGNORE_IRQS=""
