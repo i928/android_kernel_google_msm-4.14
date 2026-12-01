@@ -55,6 +55,7 @@ struct bal_irq {
 	unsigned int delta_nr;
 	unsigned int old_nr;
 	int prev_cpu;
+	int moved_cpu;	/* CPU we last pinned this IRQ to, -1 if none */
 };
 
 struct bal_domain {
@@ -77,7 +78,13 @@ static cpumask_t cpu_exclude_mask __read_mostly;
  *            counters keep running, so re-enabling starts from fresh data.
  *   poll_ms  balancing interval, clamped to >= 100 ms (applies next wakeup).
  *   thresh   minimum scaled interrupt gap between heaviest and lightest CPU.
- *   exclude  cpulist that never receives IRQs, e.g. "6-7" ("" = none).
+ *   exclude  cpulist that never receives IRQs, e.g. "6-7" ("" = none). Active
+ *            IRQs already on a newly excluded CPU are moved off it.
+ *   ignore   IRQs never moved, by name or number, comma separated, e.g.
+ *            "msm_drm,kgsl-3d0" ("" = none).
+ * Turning enabled (or an IRQ's ignore entry) off hands every IRQ we pinned,
+ * and nobody re-pinned since, back to the default affinity, so another
+ * balancer such as msm_irqbalance starts from a clean state.
  */
 static bool enabled = IS_ENABLED(CONFIG_IRQ_SBALANCE_BOOT_ENABLED);
 module_param(enabled, bool, 0644);
@@ -86,7 +93,7 @@ module_param(poll_ms, uint, 0644);
 static unsigned int thresh = IRQ_SCALED_THRESH;
 module_param(thresh, uint, 0644);
 
-static DEFINE_SPINLOCK(exclude_lock);
+static DEFINE_SPINLOCK(param_lock);
 static bool exclude_set;
 
 static int exclude_param_set(const char *val, const struct kernel_param *kp)
@@ -102,10 +109,10 @@ static int exclude_param_set(const char *val, const struct kernel_param *kp)
 	if (ret)
 		return ret;
 
-	spin_lock(&exclude_lock);
+	spin_lock(&param_lock);
 	cpumask_copy(&cpu_exclude_mask, &mask);
 	exclude_set = true;
-	spin_unlock(&exclude_lock);
+	spin_unlock(&param_lock);
 	return 0;
 }
 
@@ -113,10 +120,10 @@ static int exclude_param_get(char *buffer, const struct kernel_param *kp)
 {
 	int ret;
 
-	spin_lock(&exclude_lock);
+	spin_lock(&param_lock);
 	ret = scnprintf(buffer, PAGE_SIZE, "%*pbl\n",
 			cpumask_pr_args(&cpu_exclude_mask));
-	spin_unlock(&exclude_lock);
+	spin_unlock(&param_lock);
 	return ret;
 }
 
@@ -126,6 +133,70 @@ static const struct kernel_param_ops exclude_param_ops = {
 };
 module_param_cb(exclude, &exclude_param_ops, NULL, 0644);
 
+#define IGNORE_LEN 256
+static char ignore_list[IGNORE_LEN] = CONFIG_SBALANCE_IGNORE_IRQS;
+
+static int ignore_param_set(const char *val, const struct kernel_param *kp)
+{
+	char buf[IGNORE_LEN];
+
+	if (strlen(val) >= IGNORE_LEN)
+		return -ENOSPC;
+
+	strlcpy(buf, val, sizeof(buf));
+	spin_lock(&param_lock);
+	strlcpy(ignore_list, strim(buf), sizeof(ignore_list));
+	spin_unlock(&param_lock);
+	return 0;
+}
+
+static int ignore_param_get(char *buffer, const struct kernel_param *kp)
+{
+	int ret;
+
+	spin_lock(&param_lock);
+	ret = scnprintf(buffer, PAGE_SIZE, "%s\n", ignore_list);
+	spin_unlock(&param_lock);
+	return ret;
+}
+
+static const struct kernel_param_ops ignore_param_ops = {
+	.set = ignore_param_set,
+	.get = ignore_param_get,
+};
+module_param_cb(ignore, &ignore_param_ops, NULL, 0644);
+
+/* Is this IRQ in the comma/space separated list of IRQ names or numbers? */
+static bool irq_ignored(struct irq_desc *desc, const char *list)
+{
+	unsigned int irq = irq_desc_get_irq(desc), n;
+	const char *p = list;
+	char tok[32];
+	size_t len;
+	bool hit = false;
+
+	while (!hit) {
+		p += strspn(p, ", ");
+		len = strcspn(p, ", ");
+		if (!len)
+			break;
+		if (len < sizeof(tok)) {
+			memcpy(tok, p, len);
+			tok[len] = '\0';
+			if (!kstrtouint(tok, 10, &n)) {
+				hit = n == irq;
+			} else {
+				raw_spin_lock_irq(&desc->lock);
+				hit = desc->action && desc->action->name &&
+				      !strcmp(desc->action->name, tok);
+				raw_spin_unlock_irq(&desc->lock);
+			}
+		}
+		p += len;
+	}
+	return hit;
+}
+
 void sbalance_desc_add(struct irq_desc *desc)
 {
 	struct bal_irq *bi;
@@ -134,7 +205,7 @@ void sbalance_desc_add(struct irq_desc *desc)
 	if (WARN_ON(!bi))
 		return;
 
-	*bi = (typeof(*bi)){ .desc = desc };
+	*bi = (typeof(*bi)){ .desc = desc, .moved_cpu = -1 };
 	spin_lock(&bal_irq_lock);
 	list_add_tail_rcu(&bi->node, &bal_irq_list);
 	spin_unlock(&bal_irq_lock);
@@ -218,10 +289,25 @@ static int move_irq_to_cpu(struct bal_irq *bi, int cpu)
 	if (!ret) {
 		/* Update the old interrupt count using the new CPU */
 		bi->old_nr = *per_cpu_ptr(desc->kstat_irqs, cpu);
+		bi->moved_cpu = cpu;
 		pr_debug("Moved IRQ%d (CPU%d -> CPU%d)\n",
 			 irq_desc_get_irq(desc), prev_cpu, cpu);
 	}
 	return ret;
+}
+
+/* Hand an IRQ we pinned back to the default affinity, unless it was re-pinned */
+static void restore_irq(struct bal_irq *bi)
+{
+	struct irq_desc *desc = bi->desc;
+
+	raw_spin_lock_irq(&desc->lock);
+	if (cpumask_equal(desc->irq_common_data.affinity,
+			  cpumask_of(bi->moved_cpu)))
+		irq_set_affinity_locked(&desc->irq_data, irq_default_affinity,
+					false);
+	raw_spin_unlock_irq(&desc->lock);
+	bi->moved_cpu = -1;
 }
 
 static unsigned int scale_intrs(unsigned int intrs, int cpu)
@@ -266,9 +352,32 @@ static bool find_min_bd(const cpumask_t *mask, const cpumask_t *excl,
 	return max_intrs - min_intrs < READ_ONCE(thresh);
 }
 
-static void balance_irqs(bool prime)
+/* The least interrupt-heavy CPU in mask that isn't excluded, or NULL */
+static struct bal_domain *least_bd(const cpumask_t *mask, const cpumask_t *excl)
+{
+	struct bal_domain *bd, *min_bd = NULL;
+	unsigned int intrs, min_intrs = UINT_MAX;
+	int cpu;
+
+	for_each_cpu(cpu, mask) {
+		if (cpumask_test_cpu(cpu, excl))
+			continue;
+		bd = per_cpu_ptr(&balance_data, cpu);
+		intrs = scale_intrs(bd->intrs, bd->cpu);
+		if (intrs < min_intrs) {
+			min_intrs = intrs;
+			min_bd = bd;
+		}
+	}
+	return min_bd;
+}
+
+static void balance_irqs(bool on)
 {
 	static cpumask_t cpus, excl;
+	static char ign[IGNORE_LEN];
+	struct bal_irq *tmp;
+	bool ignored;
 	struct bal_domain *bd, *max_bd, *min_bd;
 	unsigned int intrs, max_intrs;
 	bool moved_irq = false;
@@ -278,9 +387,10 @@ static void balance_irqs(bool prime)
 	cpus_read_lock();
 	rcu_read_lock();
 
-	spin_lock(&exclude_lock);
+	spin_lock(&param_lock);
 	cpumask_copy(&excl, &cpu_exclude_mask);
-	spin_unlock(&exclude_lock);
+	strlcpy(ign, ignore_list, sizeof(ign));
+	spin_unlock(&param_lock);
 
 	/* Find the available CPUs for balancing, if there are any */
 	cpumask_copy(&cpus, cpu_active_mask);
@@ -309,7 +419,13 @@ static void balance_irqs(bool prime)
 		if (!__irq_can_set_affinity(bi->desc))
 			continue;
 
-		if (!update_irq_data(bi, &cpu))
+		ignored = ign[0] && irq_ignored(bi->desc, ign);
+
+		/* Hand back what we pinned when disabled or now ignored */
+		if ((!on || ignored) && bi->moved_cpu >= 0)
+			restore_irq(bi);
+
+		if (!update_irq_data(bi, &cpu) || ignored)
 			continue;
 
 		/* Ignore for this run if the IRQ isn't on the expected CPU */
@@ -324,8 +440,23 @@ static void balance_irqs(bool prime)
 	}
 
 	/* Disabled: counters are now current, but don't move anything */
-	if (prime)
+	if (!on)
 		goto unlock;
+
+	/* Move active IRQs off excluded CPUs (e.g. after exclude changed) */
+	for_each_cpu_and(cpu, &cpus, &excl) {
+		bd = per_cpu_ptr(&balance_data, cpu);
+		list_for_each_entry_safe(bi, tmp, &bd->movable_irqs, move_node) {
+			min_bd = least_bd(&cpus, &excl);
+			if (!min_bd)
+				break;
+			if (move_irq_to_cpu(bi, min_bd->cpu))
+				continue;
+			list_del_init(&bi->move_node);
+			min_bd->intrs += bi->delta_nr;
+			bd->intrs -= min(bi->delta_nr, bd->intrs);
+		}
+	}
 
 	/* Find the most interrupt-heavy CPU with movable IRQs */
 	while (1) {
@@ -451,11 +582,11 @@ static int __noreturn sbalance_thread(void *data)
 	int cpu;
 
 	/* Parse the Kconfig list of CPUs to exclude, unless the cmdline set it */
-	spin_lock(&exclude_lock);
+	spin_lock(&param_lock);
 	if (!exclude_set &&
 	    cpulist_parse(CONFIG_SBALANCE_EXCLUDE_CPUS, &cpu_exclude_mask))
 		cpu_exclude_mask = CPU_MASK_NONE;
-	spin_unlock(&exclude_lock);
+	spin_unlock(&param_lock);
 
 	/* Initialize the data used for balancing */
 	for_each_possible_cpu(cpu) {
@@ -467,7 +598,7 @@ static int __noreturn sbalance_thread(void *data)
 	set_freezable();
 	while (1) {
 		sbalance_wait(msecs_to_jiffies(max(READ_ONCE(poll_ms), 100U)));
-		balance_irqs(!READ_ONCE(enabled));
+		balance_irqs(READ_ONCE(enabled));
 	}
 }
 
