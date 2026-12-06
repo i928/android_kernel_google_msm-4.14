@@ -1037,6 +1037,52 @@ end:
 	return rc;
 }
 
+/**
+ * sde_connector_set_property - legacy (non-atomic) connector property hook
+ * @connector: Pointer to drm connector structure
+ * @property: Pointer to targeted drm property
+ * @val: Updated property value
+ *
+ * Retire fence counterpart of sde_crtc_set_property(): the sdm845 HWC
+ * fetches it after each nonblocking commit via OBJ_SETPROPERTY. Create
+ * it against the current timeline (msm-4.9 behaviour) instead of
+ * committing a new state.
+ * @Returns: Zero on success, -ENOIOCTLCMD to use the atomic path
+ */
+static int sde_connector_set_property(struct drm_connector *connector,
+		struct drm_property *property, uint64_t val)
+{
+	struct sde_connector *c_conn;
+	uint64_t fence_fd;
+	int rc;
+
+	if (!connector || !property)
+		return -ENOIOCTLCMD;
+
+	c_conn = to_sde_connector(connector);
+	if (msm_property_index(&c_conn->property_info, property) !=
+			CONNECTOR_PROP_RETIRE_FENCE)
+		return -ENOIOCTLCMD;
+
+	if (!val)
+		return 0;
+
+	rc = sde_fence_create(c_conn->retire_fence, &fence_fd, 0);
+	if (rc) {
+		SDE_ERROR("fence create failed rc:%d\n", rc);
+		return rc;
+	}
+
+	if (copy_to_user((uint64_t __user *)(uintptr_t)val, &fence_fd,
+			sizeof(uint64_t))) {
+		SDE_ERROR("copy to user failed\n");
+		put_unused_fd(fence_fd);
+		return -EFAULT;
+	}
+
+	return 0;
+}
+
 static int sde_connector_atomic_set_property(struct drm_connector *connector,
 		struct drm_connector_state *state,
 		struct drm_property *property,
@@ -1641,6 +1687,7 @@ static const struct drm_connector_funcs sde_connector_ops = {
 	.fill_modes =             sde_connector_fill_modes,
 	.atomic_duplicate_state = sde_connector_atomic_duplicate_state,
 	.atomic_destroy_state =   sde_connector_atomic_destroy_state,
+	.set_property =           sde_connector_set_property,
 	.atomic_set_property =    sde_connector_atomic_set_property,
 	.atomic_get_property =    sde_connector_atomic_get_property,
 	.late_register =          sde_connector_late_register,
