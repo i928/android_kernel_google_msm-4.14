@@ -495,6 +495,40 @@ out:
 	return ret;
 }
 
+/*
+ * Atomic drivers may still provide a legacy ->set_property hook for
+ * properties that only hand data back to userspace and must not cause a
+ * commit (msm sde output/retire fences queried by msm-4.9 era HWCs). The
+ * hook returns -ENOIOCTLCMD for anything it does not handle.
+ */
+static int set_property_atomic_legacy_hook(struct drm_mode_object *obj,
+					   struct drm_property *prop,
+					   uint64_t prop_value)
+{
+	struct drm_crtc *crtc;
+	struct drm_connector *connector;
+	int ret = -ENOIOCTLCMD;
+
+	switch (obj->type) {
+	case DRM_MODE_OBJECT_CRTC:
+		crtc = obj_to_crtc(obj);
+		if (!crtc->funcs->set_property)
+			break;
+		drm_modeset_lock(&crtc->mutex, NULL);
+		ret = crtc->funcs->set_property(crtc, prop, prop_value);
+		drm_modeset_unlock(&crtc->mutex);
+		break;
+	case DRM_MODE_OBJECT_CONNECTOR:
+		connector = obj_to_connector(obj);
+		if (connector->funcs->set_property)
+			ret = connector->funcs->set_property(connector, prop,
+							     prop_value);
+		break;
+	}
+
+	return ret;
+}
+
 int drm_mode_obj_set_property_ioctl(struct drm_device *dev, void *data,
 				    struct drm_file *file_priv)
 {
@@ -517,9 +551,13 @@ int drm_mode_obj_set_property_ioctl(struct drm_device *dev, void *data,
 	if (!property)
 		goto out_unref;
 
-	if (drm_drv_uses_atomic_modeset(property->dev))
-		ret = set_property_atomic(arg_obj, property, arg->value);
-	else
+	if (drm_drv_uses_atomic_modeset(property->dev)) {
+		ret = set_property_atomic_legacy_hook(arg_obj, property,
+						      arg->value);
+		if (ret == -ENOIOCTLCMD)
+			ret = set_property_atomic(arg_obj, property,
+						  arg->value);
+	} else
 		ret = set_property_legacy(arg_obj, property, arg->value);
 
 out_unref:

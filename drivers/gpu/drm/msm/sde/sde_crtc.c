@@ -6032,7 +6032,7 @@ static void sde_crtc_install_properties(struct drm_crtc *crtc,
 }
 
 static int _sde_crtc_get_output_fence(struct drm_crtc *crtc,
-	const struct drm_crtc_state *state, uint64_t *val)
+	const struct drm_crtc_state *state, uint64_t *val, bool legacy)
 {
 	struct sde_crtc *sde_crtc;
 	struct sde_crtc_state *cstate;
@@ -6058,7 +6058,7 @@ static int _sde_crtc_get_output_fence(struct drm_crtc *crtc,
 	 * phase completes for first commit of dp. Hence, check for video
 	 * mode capability for current commit from new_connector_state.
 	 */
-	if (!state->encoder_mask) {
+	if (!state->encoder_mask && state->state) {
 		for_each_oldnew_connector_in_state(state->state, conn,
 				 old_conn_state, new_conn_state, i) {
 			if (!new_conn_state || new_conn_state->crtc != crtc)
@@ -6086,9 +6086,12 @@ static int _sde_crtc_get_output_fence(struct drm_crtc *crtc,
 	/*
 	 * Hwcomposer now queries the fences using the commit list in atomic
 	 * commit ioctl. The offset should be set to next timeline
-	 * which will be incremented during the prepare commit phase
+	 * which will be incremented during the prepare commit phase.
+	 * Legacy (msm-4.9 style) callers query the fence right after the
+	 * commit ioctl instead, against the current timeline.
 	 */
-	offset++;
+	if (!legacy)
+		offset++;
 	SDE_EVT32(DRMID(crtc), is_vid, offset);
 
 	return sde_fence_create(sde_crtc->output_fence, val, offset);
@@ -6170,7 +6173,7 @@ static int sde_crtc_atomic_set_property(struct drm_crtc *crtc,
 		if (!val)
 			goto exit;
 
-		ret = _sde_crtc_get_output_fence(crtc, state, &fence_fd);
+		ret = _sde_crtc_get_output_fence(crtc, state, &fence_fd, false);
 		if (ret) {
 			SDE_ERROR("fence create failed rc:%d\n", ret);
 			goto exit;
@@ -6207,6 +6210,54 @@ exit:
 
 	SDE_ATRACE_END("sde_crtc_atomic_set_property");
 	return ret;
+}
+
+/**
+ * sde_crtc_set_property - legacy (non-atomic) crtc property hook
+ * @crtc: Pointer to drm crtc structure
+ * @property: Pointer to targeted drm property
+ * @val: Updated property value
+ *
+ * The sdm845 (msm-4.9 era) HWC fetches the release fence after each
+ * nonblocking commit through DRM_IOCTL_MODE_OBJ_SETPROPERTY. On 4.14
+ * that ioctl builds and commits a whole new atomic state, which waits
+ * for the previous frame and kicks off an extra one, so every frame
+ * costs three vsyncs. Create the fence against the current state, as
+ * msm-4.9 did, and leave every other property to the atomic path.
+ * @Returns: Zero on success, -ENOIOCTLCMD to use the atomic path
+ */
+static int sde_crtc_set_property(struct drm_crtc *crtc,
+		struct drm_property *property, uint64_t val)
+{
+	struct sde_crtc *sde_crtc;
+	uint64_t fence_fd;
+	int ret;
+
+	if (!crtc || !crtc->state || !property)
+		return -ENOIOCTLCMD;
+
+	sde_crtc = to_sde_crtc(crtc);
+	if (msm_property_index(&sde_crtc->property_info, property) !=
+			CRTC_PROP_OUTPUT_FENCE)
+		return -ENOIOCTLCMD;
+
+	if (!val)
+		return 0;
+
+	ret = _sde_crtc_get_output_fence(crtc, crtc->state, &fence_fd, true);
+	if (ret) {
+		SDE_ERROR("fence create failed rc:%d\n", ret);
+		return ret;
+	}
+
+	if (copy_to_user((uint64_t __user *)(uintptr_t)val, &fence_fd,
+			sizeof(uint64_t))) {
+		SDE_ERROR("copy to user failed\n");
+		put_unused_fd(fence_fd);
+		return -EFAULT;
+	}
+
+	return 0;
 }
 
 /**
@@ -6811,6 +6862,7 @@ static const struct drm_crtc_funcs sde_crtc_funcs = {
 	.set_config = drm_atomic_helper_set_config,
 	.destroy = sde_crtc_destroy,
 	.page_flip = drm_atomic_helper_page_flip,
+	.set_property = sde_crtc_set_property,
 	.atomic_set_property = sde_crtc_atomic_set_property,
 	.atomic_get_property = sde_crtc_atomic_get_property,
 	.reset = sde_crtc_reset,
