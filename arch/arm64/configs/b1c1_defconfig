@@ -47,7 +47,7 @@ CONFIG_EMBEDDED=y
 # form instead and the reference disappears. sunfish_defconfig disables it
 # too (see the debug/tracing trim note near the end of that file), so this
 # also keeps the two defconfigs consistent.
-# CONFIG_SLUB_DEBUG is not set
+CONFIG_SLUB_DEBUG=y
 # CONFIG_COMPAT_BRK is not set
 CONFIG_PROFILING=y
 CONFIG_JUMP_LABEL=y
