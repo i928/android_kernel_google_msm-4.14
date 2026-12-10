@@ -1209,9 +1209,18 @@ static int cs35l36_handle_of_data(struct i2c_client *i2c_client,
 	struct irq_cfg *irq_gpio_config = &pdata->irq_config;
 	struct device_node *irq_gpio;
 	unsigned int val, ret;
+	const char *dev_name;
 
 	if (!np)
 		return 0;
+
+	/*
+	 * floral (sm8150_floral.c) finds the amps by component name
+	 * ("cs35l36_l"/"cs35l36_r" from cirrus,name); b1c1 has no
+	 * cirrus,name and keeps the default "cs35l36.<bus>-<addr>".
+	 */
+	if (!of_property_read_string(np, "cirrus,name", &dev_name))
+		dev_set_name(&i2c_client->dev, "%s", dev_name);
 
 	ret = of_property_read_u32(np, "cirrus,boost-ctl-millivolt", &val);
 	if (ret >= 0) {
