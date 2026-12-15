@@ -233,10 +233,7 @@ source "drivers/sensors/Kconfig"
 source "drivers/esoc/Kconfig"
 
 # drivers/kernelsu/Kconfig, or drivers/Kconfig.nokernelsu when the
-# KernelSU-Next submodule is not checked out (chosen in the top Makefile).
-config KSU_KCONFIG
-	string
-	option env="KSU_KCONFIG"
-
-source "$KSU_KCONFIG"
+# KernelSU-Next submodule is not checked out (KSU_KCONFIG, chosen and
+# exported in the top Makefile; Kconfig reads it as $(KSU_KCONFIG)).
+source "$(KSU_KCONFIG)"
 endmenu
