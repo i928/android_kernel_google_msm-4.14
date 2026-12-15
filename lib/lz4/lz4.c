@@ -154,7 +154,7 @@
  * which may make public functions static (such as an import into the Linux kernel) */
 #ifndef LZ4_SEPARATE_FUNCTION
 #  if (defined(__GNUC__) || defined(__clang__)) && !defined(LZ4_CUSTOM_VISIBILITY)
-#    define LZ4_SEPARATE_FUNCTION static __attribute__((noinline, used))
+#    define LZ4_SEPARATE_FUNCTION static __attribute__((__noinline__, __used__))   /* kernel: noinline and used are macros */
 #  else
 #    define LZ4_SEPARATE_FUNCTION LZ4_FORCE_NOINLINE
 #  endif
