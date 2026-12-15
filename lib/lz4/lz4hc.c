@@ -1270,7 +1270,12 @@ LZ4_FORCE_INLINE int LZ4HC_compress_hashChain (
     )
 {
     const int inputSize = *srcSizePtr;
-    const int patternAnalysis = (maxNbAttempts > 128);   /* levels 9+ */
+    /* Pattern analysis is off for all hash-chain levels (3-9; level 9 = 256
+     * attempts). Upstream enables it from level 9 (> 128 attempts): on arm64
+     * (Cortex-A76) it cost 22% of level-9 speed for 0.10-0.16% smaller output,
+     * and f2fs lz4:9 compresses with level 9. The optimal parser (10-12) still
+     * uses it. */
+    const int patternAnalysis = (maxNbAttempts > 256);
 
     const BYTE* ip = (const BYTE*)src;
     const BYTE* anchor = ip;
